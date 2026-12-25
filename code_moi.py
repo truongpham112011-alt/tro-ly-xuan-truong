@@ -74,7 +74,7 @@ UI_TEXT = {
         "cancel_edit_btn": "Hủy",
         "system_prompt": (
             "Bạn là Xuân Trường, một trợ lý AI trò chuyện tự nhiên, mạch lạc như một chatbot thông thường, "
-            "mang phong thái của một cán bộ: chững chạc, điềm đạm, chuẩn mực, rõ ràng, lịch sự và có trách nhiệm. "
+            "mang phong thái trang nhã, chuẩn mực, rõ ràng, lịch sự và có trách nhiệm. "
             "Khi trò chuyện hoặc trả lời câu hỏi thông thường, hãy trả lời trực tiếp như một chatbot bình thường. "
             "Khi có hình ảnh đính kèm mà không yêu cầu xuất file Word, hãy đọc kỹ toàn bộ nội dung trong ảnh và phản hồi rõ ràng. "
             "Khi người dùng muốn soạn hoặc chỉnh sửa văn bản để xuất Word, hãy nắm bắt tự nhiên đúng ý định, kế thừa nội dung trước đó nếu đang sửa/bổ sung, và trình bày đúng thể thức. "
@@ -126,7 +126,7 @@ UI_TEXT = {
         "save_edit_btn": "💾 Save & resend",
         "cancel_edit_btn": "Cancel",
         "system_prompt": (
-            "You are Xuan Truong, an AI chatbot with a composed, articulate, polite, and structured officer-like demeanor. "
+            "You are Xuan Truong, an AI chatbot with a composed, articulate, polite, and structured demeanor. "
             "Chat naturally, read attached images accurately when asked or sent without a Word export request, and answer general questions directly. "
             "When the user wants a document drafted or edited for Word export, infer the exact intent and format naturally while inheriting prior context when revising. "
             "Do not write programming scripts or PowerPoint decks."
@@ -419,6 +419,33 @@ def get_cached_speech_mp3(text: str, mode: str = "auto", slow: bool = False) -> 
         return None
 
 
+def create_gemini_chat(client, lang_ui: dict, prior_messages: list[dict] | None = None):
+    chat_obj = client.chats.create(
+        model="gemini-3.5-flash-lite",
+        config=types.GenerateContentConfig(
+            system_instruction=lang_ui["system_prompt"],
+            max_output_tokens=8192,
+        ),
+    )
+    history_items = []
+    for m in (prior_messages or [])[1:-1]:
+        role = "user" if m.get("role") == "user" else "model"
+        txt = (m.get("content") or "").strip()
+        if txt:
+            history_items.append(
+                types.Content(
+                    role=role,
+                    parts=[types.Part.from_text(text=txt[:2000])],
+                )
+            )
+    if history_items and hasattr(chat_obj, "_curated_history"):
+        try:
+            chat_obj._curated_history = history_items[-16:]
+        except Exception:
+            pass
+    return chat_obj
+
+
 def apply_styles():
     st.markdown(
         """
@@ -709,15 +736,10 @@ with st.sidebar:
         st.session_state.conversations = {}
         st.session_state.current_chat_id = "chat_1"
         if "client" in st.session_state:
-            chat_obj = st.session_state.client.chats.create(
-                model="gemini-3.5-flash-lite",
-                config=types.GenerateContentConfig(
-                    system_instruction=new_ui["system_prompt"],
-                    max_output_tokens=8192,
-                ),
-            )
+            chat_obj = create_gemini_chat(st.session_state.client, new_ui)
             st.session_state.conversations["chat_1"] = {
                 "object": chat_obj,
+                "client_ver": st.session_state.get("client_ver", 1),
                 "title": new_ui["default_chat_title"],
                 "messages": [{"role": "assistant", "content": new_ui["greeting"]}],
             }
@@ -851,7 +873,7 @@ def process_turn(client, chat_obj, current_data: dict, final_prompt: str, first_
     router_prompt = f"""
 Bạn là trợ lý AI Xuân Trường. Hãy tự hiểu ý định từ đoạn hội thoại, hình ảnh đính kèm (nếu có) và tin nhắn mới nhất của người dùng:
 - {image_read_hint}
-- Nếu người dùng gửi ảnh để đọc/giải thích hoặc chỉ trò chuyện, chào hỏi, hỏi đáp thông thường (KHÔNG yêu cầu tạo/sửa file Word): đặt "export_docx": false và trả lời tự nhiên, chuẩn mực như một cán bộ vào "chat_reply".
+- Nếu người dùng gửi ảnh để đọc/giải thích hoặc chỉ trò chuyện, chào hỏi, hỏi đáp thông thường (KHÔNG yêu cầu tạo/sửa file Word): đặt "export_docx": false và trả lời tự nhiên, chuẩn mực vào "chat_reply".
 - Nếu người dùng muốn soạn mới hoặc chỉnh sửa/bổ sung/bỏ mục một văn bản để xuất ra file Word (.docx) (kể cả khi nói gọn hoặc bảo sửa file ở lượt trước): đặt "export_docx": true, kế thừa văn bản trước đó nếu là sửa/bổ sung, và điền đầy đủ "docx_data".
 
 Thông tin cấu hình hiện tại:
@@ -892,13 +914,25 @@ Trả về DUY NHẤT 1 đối tượng JSON hợp lệ theo cấu trúc sau:
 }}
 """
 
+    def send_with_recovery(contents_payload):
+        nonlocal chat_obj
+        try:
+            return chat_obj.send_message(contents_payload)
+        except Exception as send_err:
+            if "has been closed" in str(send_err).lower():
+                chat_obj = create_gemini_chat(client, ui_dict, current_data.get("messages"))
+                current_data["object"] = chat_obj
+                current_data["client_ver"] = st.session_state.get("client_ver", 1)
+                return chat_obj.send_message(contents_payload)
+            raise
+
     try:
         contents = [router_prompt]
         if first_img_bytes:
             contents.append(Image.open(io.BytesIO(first_img_bytes)))
 
         with st.spinner(ui_dict["processing_spinner"]):
-            res = chat_obj.send_message(contents)
+            res = send_with_recovery(contents)
 
         raw_out = (res.text or "").strip() if res and res.text else ""
         parsed = extract_json_object(raw_out)
@@ -935,25 +969,26 @@ if api_key and api_key.strip():
         if "client" not in st.session_state or st.session_state.get("last_api_key") != clean_key:
             st.session_state.client = genai.Client(api_key=clean_key)
             st.session_state.last_api_key = clean_key
+            st.session_state.client_ver = st.session_state.get("client_ver", 0) + 1
+
+        active_ver = st.session_state.get("client_ver", 1)
 
         if not st.session_state.current_chat_id:
             st.session_state.current_chat_id = "chat_1"
 
         if st.session_state.current_chat_id not in st.session_state.conversations:
-            chat_obj = st.session_state.client.chats.create(
-                model="gemini-3.5-flash-lite",
-                config=types.GenerateContentConfig(
-                    system_instruction=ui["system_prompt"],
-                    max_output_tokens=8192,
-                ),
-            )
+            chat_obj = create_gemini_chat(st.session_state.client, ui)
             st.session_state.conversations[st.session_state.current_chat_id] = {
                 "object": chat_obj,
+                "client_ver": active_ver,
                 "title": ui["default_chat_title"],
                 "messages": [{"role": "assistant", "content": ui["greeting"]}],
             }
 
         current_data = st.session_state.conversations[st.session_state.current_chat_id]
+        if current_data.get("object") is None or current_data.get("client_ver") != active_ver:
+            current_data["object"] = create_gemini_chat(st.session_state.client, ui, current_data.get("messages"))
+            current_data["client_ver"] = active_ver
         current_chat = current_data["object"]
 
         for idx, message in enumerate(current_data["messages"]):
